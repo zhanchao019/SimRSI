@@ -1,7 +1,8 @@
-"""Unit & integration test suite for DynaMimic-RSI Phase 2 (custom + real Menagerie robots)."""
+"""Comprehensive v0.3.0 Unit & Integration Test Suite for SimRSI (10 Peer-Review Verification Gates)."""
 
 from __future__ import annotations
 
+import copy
 import os
 import unittest
 
@@ -10,18 +11,18 @@ import numpy as np
 import torch
 
 from dynamimic_rsi import (
+    ArmTabletopEnv,
     AutonomousRoomExplorer,
     DifferentiableRewardSandbox,
     DifferentiableRigidBodyModel,
     DynaMimicWorldModel,
-    MenagerieFrankaEnv,
-    MenagerieG1Env,
-    RSIConversationalLoop,
     ReplayRenderer,
+    SkillLibrary,
+    SkillRecord,
+    evaluate_oracle_task,
     make_env,
 )
 from dynamimic_rsi.mujoco_env import MENAGERIE_ROOT
-from dynamimic_rsi.rsi_agent import DEFAULT_SKILLS
 
 
 def _parity_check(model: mujoco.MjModel, seed: int = 42, use_keyframe: bool = True):
@@ -73,53 +74,152 @@ def _parity_check(model: mujoco.MjModel, seed: int = 42, use_keyframe: bool = Tr
     }
 
 
-class TestDynaMimicPhase2(unittest.TestCase):
-    def test_custom_arm_parity(self):
+class TestSimRSIv03(unittest.TestCase):
+    def test_01_custom_arm_parity(self):
         env = make_env("arm_push_puck")
         err = _parity_check(env.model, seed=1, use_keyframe=False)
         for k, val in err.items():
             self.assertLess(val, 1e-10, f"arm {k} err={val}")
 
-    def test_custom_humanoid_parity(self):
+    def test_02_custom_humanoid_parity(self):
         env = make_env("humanoid_crouch_to_stand_recovery")
         err = _parity_check(env.model, seed=2, use_keyframe=False)
         for k, val in err.items():
             self.assertLess(val, 1e-10, f"humanoid {k} err={val}")
 
-    def test_menagerie_franka_crba_rnea_jac(self):
+    def test_03_menagerie_franka_crba_rnea_jac(self):
         path = os.path.join(MENAGERIE_ROOT, "franka_emika_panda", "scene.xml")
         m = mujoco.MjModel.from_xml_path(path)
         err = _parity_check(m, seed=42, use_keyframe=True)
         for k, val in err.items():
             self.assertLess(val, 1e-10, f"franka {k} err={val}")
 
-    def test_menagerie_unitree_g1_crba_rnea_jac(self):
+    def test_04_menagerie_unitree_g1_crba_rnea_jac(self):
         path = os.path.join(MENAGERIE_ROOT, "unitree_g1", "scene.xml")
         m = mujoco.MjModel.from_xml_path(path)
         err = _parity_check(m, seed=42, use_keyframe=True)
         for k, val in err.items():
             self.assertLess(val, 1e-10, f"unitree_g1 {k} err={val}")
 
-    def test_reward_sandbox_blocks_unsafe_code(self):
-        with self.assertRaises(ValueError):
-            DifferentiableRewardSandbox("import os\ndef compute_reward(s): return s['x']")
+    def test_05_subprocess_reward_sandbox(self):
+        for bad_code in [
+            "import os\ndef compute_reward(s): return s['x']",
+            "def compute_reward(s): return s['__class__']",
+            "def compute_reward(s):\n    while True: pass\n    return s['x']",
+            "def compute_reward(s): return torch.tensor(1.0, dtype=torch.float64)",
+        ]:
+            with self.assertRaises(ValueError):
+                DifferentiableRewardSandbox(bad_code)
         sb = DifferentiableRewardSandbox("def compute_reward(s): return -torch.sum(s['x']**2)")
-        out = sb({"x": torch.tensor([1.0, 2.0])})
+        out = sb({"x": torch.tensor([1.0, 2.0], dtype=torch.float64)})
         self.assertAlmostEqual(float(out.item()), -5.0)
 
-    def test_contact_cone_gradient(self):
+    def test_06_oracle_counterexample_predicates(self):
+        r_puck_far = evaluate_oracle_task(
+            "arm_push_puck",
+            {"puck_goal_dist": 0.100},
+            {"puck_goal_dist": 0.074, "puck_speed": 0.01, "ee_puck_impulse": 0.20, "puck_z": 0.025},
+        )
+        self.assertFalse(r_puck_far.success)
+        r_puck_no_touch = evaluate_oracle_task(
+            "arm_push_puck",
+            {"puck_goal_dist": 0.100},
+            {"puck_goal_dist": 0.020, "puck_speed": 0.01, "ee_puck_impulse": 0.0, "puck_z": 0.025},
+        )
+        self.assertFalse(r_puck_no_touch.success)
+
+        r_drw_neg = evaluate_oracle_task(
+            "arm_slide_drawer_open",
+            {"drawer_open_disp": 0.0},
+            {"drawer_open_disp": -0.05, "drawer_vel": 0.0, "ee_drawer_impulse": 0.50},
+        )
+        self.assertFalse(r_drw_neg.success)
+
+        r_box = evaluate_oracle_task(
+            "humanoid_walk_and_touch_box",
+            {"pelvis_x": 0.0},
+            {"pelvis_height": 0.72, "upright_z": 0.96, "dist_to_box": 0.65, "box_contact_impulse": 0.0, "ncon": 0},
+        )
+        self.assertFalse(r_box.success)
+
+        r_g1_fall = evaluate_oracle_task(
+            "g1_stand_balance_and_lean",
+            {"hand_target_dist": 0.30},
+            {"hand_target_dist": 0.15, "pelvis_height": 0.50, "upright_z": 0.60},
+        )
+        r_g1_stand = evaluate_oracle_task(
+            "g1_stand_balance_and_lean",
+            {"hand_target_dist": 0.30},
+            {"hand_target_dist": 0.29, "pelvis_height": 0.74, "upright_z": 0.98},
+        )
+        self.assertFalse(r_g1_fall.constraint_ok)
+        self.assertFalse(r_g1_fall.success)
+        self.assertLess(r_g1_fall.selection_key, r_g1_stand.selection_key)
+
+    def test_07_pairwise_contact_causal_gradient(self):
+        env = ArmTabletopEnv(task="push_puck")
+        q0, v0 = env.sample_initial_state(np.random.default_rng(7), mode="nominal")
+        q0[:4] = np.array([0.0, -0.31, 1.54, -1.23])
+        wm_off = DynaMimicWorldModel(env.rbm, dt=env.dt, substeps=4, enable_pairwise_object_contact=False)
+        wm_on = DynaMimicWorldModel(env.rbm, dt=env.dt, substeps=4, enable_pairwise_object_contact=True)
+
+        u_off = torch.tensor([0.0, 0.35, -0.25, 0.0], dtype=torch.float64, requires_grad=True)
+        q_f, v_f = torch.tensor(q0), torch.tensor(v0)
+        for _ in range(4):
+            q_f, v_f = wm_off.step(q_f, v_f, u_off)
+        q_f[env.puck_qadr].backward()
+        self.assertEqual(float(torch.linalg.norm(u_off.grad).item()), 0.0)
+
+        u_on = torch.tensor([0.0, 0.35, -0.25, 0.0], dtype=torch.float64, requires_grad=True)
+        q_t, v_t = torch.tensor(q0), torch.tensor(v0)
+        for _ in range(4):
+            q_t, v_t = wm_on.step(q_t, v_t, u_on)
+        q_t[env.puck_qadr].backward()
+        self.assertGreater(float(torch.linalg.norm(u_on.grad).item()), 1e-3)
+
+    def test_08_skill_library_regression_guard(self):
+        lib = SkillLibrary()
+        sd_valid = {
+            "ctrl_low": -torch.ones(4, dtype=torch.float64),
+            "ctrl_high": torch.ones(4, dtype=torch.float64),
+            "default_ctrl": torch.zeros(4, dtype=torch.float64),
+            "ctrl_half": torch.ones(4, dtype=torch.float64),
+            "net.0.weight": torch.ones((64, 23), dtype=torch.float64),
+        }
+        rec_v1 = SkillRecord(
+            name="arm_slide_drawer_open",
+            verdict="SUCCESS",
+            baseline_metrics={},
+            final_metrics={},
+            baseline_score=0.0,
+            final_score=1.8,
+            actor_state_dict=sd_valid,
+            val_constraint_rate=1.0,
+            val_success_rate=0.83,
+        )
+        ok1, _ = lib.commit(rec_v1, expected_act_dim=4)
+        self.assertTrue(ok1)
+
+        rec_worse = copy.deepcopy(rec_v1)
+        rec_worse.val_success_rate = 0.33
+        ok2, reason2 = lib.commit(rec_worse, expected_act_dim=4)
+        self.assertFalse(ok2)
+        self.assertIn("REJECTED_REGRESSION", reason2)
+        self.assertEqual(lib.get("arm_slide_drawer_open").val_success_rate, 0.83)
+
+    def test_09_contact_cone_gradient(self):
         env = make_env("humanoid_crouch_to_stand_recovery")
         wm = DynaMimicWorldModel(env.rbm, dt=env.dt, contact_body_names=["l_foot", "r_foot"])
         pz = torch.tensor(-0.01, dtype=torch.float64, requires_grad=True)
         vel = torch.tensor([0.2, -0.1, -0.3], dtype=torch.float64, requires_grad=True)
-        fw, fn = wm.smooth_contact_force(pz, vel)
+        _, fn = wm.smooth_contact_force(pz, vel)
         fn.backward()
         self.assertGreater(float(fn.item()), 0.0)
         self.assertLess(float(pz.grad.item()), 0.0)
 
-    def test_autonomous_arm_chaining_and_renderer(self):
+    def test_10_autonomous_arm_chaining_and_renderer(self):
         explorer = AutonomousRoomExplorer(seed=42)
-        res = explorer.explore_and_chain("arm", record_trajectory=True)
+        res = explorer.explore_and_chain("arm", record_trajectory=True, use_precondition_bridge=True)
         self.assertTrue(res.continuous_no_reset)
         self.assertEqual(len(res.stage_records), 2)
         self.assertGreater(len(res.trajectory), 50)
