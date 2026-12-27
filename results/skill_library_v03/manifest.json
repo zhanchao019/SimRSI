@@ -1,0 +1,38 @@
+{
+  "arm_push_puck": [
+    {
+      "version": 1,
+      "parent_version": 0,
+      "verdict": "SUCCESS",
+      "val_success_rate": 1.0,
+      "final_score": -0.15751619351828788,
+      "precondition_bounds": {
+        "q_arm_mean": [
+          -0.00117,
+          -0.35226,
+          1.62224,
+          -1.26837
+        ],
+        "q_arm_radius": 0.18
+      }
+    }
+  ],
+  "arm_slide_drawer_open": [
+    {
+      "version": 1,
+      "parent_version": 0,
+      "verdict": "SUCCESS",
+      "val_success_rate": 1.0,
+      "final_score": 2.3308268983327562,
+      "precondition_bounds": {
+        "q_arm_mean": [
+          -0.48398,
+          -0.21941,
+          1.04109,
+          -0.82096
+        ],
+        "q_arm_radius": 0.18
+      }
+    }
+  ]
+}
