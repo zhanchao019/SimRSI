@@ -1,0 +1,272 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[letterpaper,top=19mm,bottom=20mm,left=17mm,right=17mm,columnsep=7mm]{geometry}
+\usepackage{mathptmx}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,tabularx}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{primary}{RGB}{18,74,138}
+\definecolor{accent}{RGB}{21,115,71}
+\definecolor{warn}{RGB}{165,42,42}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  citecolor=primary,
+  urlcolor=primary
+}
+
+\setlength{\parskip}{4pt plus 1.5pt minus 0.5pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{4pt}\noindent\colorbox{primary!8}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{3pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{3pt}%
+    }%
+  }\vspace{4pt}%
+}
+
+\title{\vspace{-8mm}\textbf{Counterexample-Guided Differentiable Contact Surrogates and\\Precondition-Aware Skill Chaining Under Strict Simulator Acceptance}}
+\author{\textbf{SimRSI Research Draft (v0.3.0)}\\
+\small Technical Manuscript: Method \& Empirical Evaluation Sections}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Differentiable rigid-body surrogates promise low-variance first-order policy gradients for contact-rich manipulation, yet mismatched contact stiffness, unmodeled robot--object collision pairs, or misspecified surface sliding drag can render surrogate gradients zero or actively misleading in a high-fidelity reference simulator. Rather than claiming a general differentiable replacement for full constraint-solving physics engines or open-ended autonomous self-improvement, we study a bounded, verifiable mechanism: \textbf{Counterexample-Guided World-Model Refinement with Strict Oracle Acceptance (\textsc{CEG-WM+SHAC})}. Our framework couples an exact \texttt{float64} Composite Rigid-Body / Recursive Newton--Euler (\textsc{CRBA}/\textsc{RNEA}) analytical backbone with differentiable pairwise robot--object action--reaction contact laws and smooth bounded surface-drag parameters, calibrated online from high-discrepancy transitions mined in ground-truth MuJoCo 4.2.0 rollouts. Candidate policy updates are gated by unmodifiable lexicographic physical predicates, process-isolated reward sandboxing, full optimizer-state rollback, and an initiation-set precondition bridge for zero-shot multi-skill composition. Across 60 multi-regime gradient audits, 36 equal-budget multi-seed ablations under pure object-state rewards (with $\pm 15\%$ out-of-distribution friction and mass shifts), and 100 chained episodes, \textsc{CEG-WM+SHAC} restores $0.62$--$0.99$ causal gradient cosine similarity, lifts blind test success on a friction-sensitive icy braking task from $0.0\%$ (model-free, floor-only, and fixed-prior baselines) to $41.7 \pm 20.7\%$ (up to $70.8\%$), and achieves $100.0\%$ bidirectional zero-shot skill chaining ($A \to B$ and reversed $B \to A$) while blocking $100\%$ of corrupted or regressed library commits.
+\end{abstract}
+
+\section{Problem Scope and Claim Boundaries}
+\label{sec:scope}
+
+We consider short-horizon robot manipulation tasks governed by a reference high-fidelity simulator $\mathcal{F}_{\text{ref}}$ (MuJoCo 4.2.0 with \texttt{implicitfast} integration and full frictional contact constraints~\cite{todorov2012mujoco}) under a strict real-simulator interaction budget $B$ (here $B \le 1275$ environment steps). At each control step $t$ ($\Delta t = 0.02\,\text{s}$, comprising $K=4$ substeps of $h = 0.005\,\text{s}$), a parameterized policy $\pi_\theta(o_t)$ outputs bounded actuator commands $u_t \in [u_{\min}, u_{\max}]^{n_u}$ from state observations $o_t = [q_t^\top, v_t^\top]^\top \in \mathbb{R}^{n_q + n_v}$.
+
+To avoid overclaiming, we explicitly delimit three methodological boundaries upfront:
+\begin{enumerate}
+\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+  \item \textbf{Surrogate vs.\ Reference Simulator:} Our differentiable world model $\widehat{\mathcal{F}}_\psi$ is a task-scoped analytical contact surrogate for low-cost gradient generation, \emph{not} a general-purpose differentiable solver for arbitrary mesh collisions or frictional complementarity programs~\cite{howell2022dojo}. Ground-truth MuJoCo serves strictly as the software reference oracle (\emph{sim-to-sim} verification; hardware \emph{sim-to-real} transfer is outside our scope).
+  \item \textbf{Pure Causal Object Objectives:} Shaping terms that reward end-effector proximity to an object (e.g., $-\|p_{\text{ee}} - p_{\text{obj}}\|$) confound ablation studies by letting a contact-blind surrogate accidentally bump objects in $\mathcal{F}_{\text{ref}}$. All manipulation benchmarks in Section~\ref{sec:experiments} use \emph{pure object-state training rewards} with strictly non-penetrating initial clearances ($2.5$--$9.5\,\text{mm}$).
+  \item \textbf{Verifiable Iterative Refinement vs.\ Open-Ended RSI:} Rather than unconstrained LLM curriculum invention~\cite{ma2023eureka,wang2023voyager}, we formalize iterative improvement as counterexample-driven surrogate calibration paired with lexicographic oracle acceptance, full state rollback, and precondition-checked skill composition~\cite{konidaris2009skill}.
+\end{enumerate}
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Differentiable Rigid-Body and Pairwise Action--Reaction Surrogate}
+\label{sec:surrogate}
+
+\textbf{Exact Rigid-Body Backbone.} Given generalized positions $q \in \mathbb{R}^{n_q}$ and velocities $v \in \mathbb{R}^{n_v}$ across kinematic trees (supporting free, ball, slide, and hinge joints, fixed tendons, and PD/motor actuators), $\widehat{\mathcal{F}}_\psi$ parses kinematic and inertial constants directly from \texttt{MjModel} in \texttt{float64}. Forward kinematics, spatial body/site Jacobians $J_p(q), J_r(q) \in \mathbb{R}^{3 \times n_v}$, the joint-space inertia matrix $M(q) \succ 0$ via the Composite Rigid-Body Algorithm (\textsc{CRBA}), and Coriolis/centrifugal/gravitational bias forces $c(q, v)$ via Recursive Newton--Euler (\textsc{RNEA})~\cite{featherstone2008rigid} match MuJoCo's \texttt{mj\_fullM}, \texttt{mj\_jacBody}, and \texttt{qfrc\_bias} to machine precision ($< 10^{-13}$ max absolute error across custom manipulators, Franka Emika Panda, and the 29-DoF Unitree G1).
+
+\textbf{Causal Pairwise Contact Closure.} In multi-tree manipulation scenes, the robot arm ($q_{\text{arm}}$) and unactuated objects ($q_{\text{puck}}, q_{\text{drawer}}$) occupy disjoint kinematic trees ($M_{\text{arm,obj}}(q) \equiv 0$). If a surrogate models only body-to-floor springs, the cross-tree Jacobian vanishes identically:
+\begin{equation}
+  \left.\frac{\partial q_{\text{obj}, t+H}}{\partial u_{t:t+H-1}}\right|_{\text{floor-only}} \equiv \mathbf{0},
+  \label{eq:zero_grad}
+\end{equation}
+leaving policy gradients blind to object displacement. We close this causal loop with analytical differentiable signed-distance pairs $\mathcal{P}$ spanning sphere--cylinder ($\text{ee} \leftrightarrow \text{puck}$), sphere--capsule ($\text{ee} \leftrightarrow \text{drawer U-handle}$), and 4-point perimeter body--plane ($\text{puck} \leftrightarrow \text{table}$) contacts. For each pair $(A, B) \in \mathcal{P}$ with penetration $\delta(q)$, unit normal $\hat{n}_{A\to B}(q)$, world contact point $p_c(q)$, and relative contact velocity $v_{\text{rel}} = (J_{p_c, A}(q) - J_{p_c, B}(q)) v$, we define a smooth soft-cone contact law with softness $s = 6\,\text{mm}$:
+\begin{align}
+  d(q) &= s\,\text{softplus}(\delta(q)/s), \quad g(q) = \sigma(\delta(q)/s), \\
+  f_n &= \text{softplus}_\beta\!\Big(\alpha_n(\xi)\big(k_p d(q) + k_d (v_{\text{rel}}^\top \hat{n}_{A\to B}) g(q)\big)\Big) g(q), \\
+  F_{A\to B} &= f_n \hat{n}_{A\to B} + \mu f_n \tanh\!\left(\frac{\|v_t\|}{v_0} \alpha_t(\xi)\right) \frac{v_t}{\|v_t\| + \epsilon},
+\end{align}
+where $v_t = v_{\text{rel}} - (v_{\text{rel}}^\top \hat{n}_{A\to B})\hat{n}_{A\to B}$, $(k_p, k_d, \mu)$ are log/logit-bounded physical scalars, and $(\alpha_n, \alpha_t) = 1 + c \odot \tanh(\text{MLP}_\phi(\xi))$ is a zero-initialized residual contact-cone correction over $\xi = [\delta, v_n, \|v_t\|, g]^\top$. Generalized forces are projected onto both kinematic trees via \textbf{Newton's Third Law}:
+\begin{equation}
+  \tau_{\text{pair}}(q, v) = \sum_{(A, B) \in \mathcal{P}} \Big(J_{p_c, B}(q)^\top F_{A\to B} - J_{p_c, A}(q)^\top F_{A\to B}\Big).
+  \label{eq:newton3}
+\end{equation}
+
+\textbf{Deadzone-Free Surface Sliding Drag and Semi-Implicit Step.} To capture unknown tabletop viscous/Coulomb sliding resistance without gradient clamp deadzones, we parameterize an additive sliding drag on planar object DOFs $\mathcal{I}_{\text{slide}}$ via a smooth bounded sigmoid $\gamma_{\text{drag}} = \gamma_{\max}\sigma(\tilde{\gamma}) \in (0, 15.0)$. Each substep $h$ solves a symmetric positive-definite Cholesky linear system matching MuJoCo's semi-implicit damping treatment:
+\begin{align}
+  H_{\text{eff}}(q) &= M(q) + h\,\text{diag}(d_{\text{dof}} + d_{\text{servo}} + \gamma_{\text{drag}}\mathbf{1}_{\mathcal{I}_{\text{slide}}}) + h^2 \text{diag}(k_{\text{servo}}), \nonumber\\
+  v^{+} &= \phi_{\text{vmax}}\!\Big(v + H_{\text{eff}}(q)^{-1} h\big(\tau_{\text{act}} + \tau_{\text{damp}} + \tau_{\text{pair}} + \tau_{\text{lim}} - c(q, v)\big)\Big), \nonumber\\
+  q^{+} &= \text{Integrate}_{\mathcal{M}}(q, v^{+}, h),
+  \label{eq:step}
+\end{align}
+preserving unit quaternion manifold normalization on free/ball joints.
+
+\subsection{Counterexample-Guided World-Model Calibration (\textsc{CEG-WM})}
+\label{sec:ceg}
+
+When initial priors $\psi_0 = \{k_p, k_d, \mu, \mu_{\text{plane}}, \tilde{\gamma}, \phi\}$ misestimate surface physics (e.g., assuming sticky high-drag rubber $\gamma_{\text{drag}} = 14.8, k_p = 60$ on an icy low-drag surface with $\mu_{\text{true}} = 0.04, d_{\text{true}} = 0.25$), optimizing $\pi_\theta$ inside $\widehat{\mathcal{F}}_{\psi_0}$ produces aggressive thrusts that overshoot narrow stopping zones in $\mathcal{F}_{\text{ref}}$.
+
+During each outer validation phase (plus a single 15-step directional probe episode only if initial validation records zero contact impulse), we log real transitions $\tau_i = (q_i, v_i, u_i, q_{i+1}^{\text{ref}}, v_{i+1}^{\text{ref}}, F_{i}^{\text{ref}})$ into a bounded counterexample buffer $\mathcal{B}_{\text{ce}}$ ($|\mathcal{B}_{\text{ce}}| \le 220$). Before policy optimization in outer iteration $k$, we score candidate transitions by object-state prediction discrepancy prioritized by physical motion:
+\begin{equation}
+  e_i = \|\hat{q}_{i+1}[\mathcal{I}_q] - q_{i+1}^{\text{ref}}[\mathcal{I}_q]\|_2^2 + \lambda_v \|\hat{v}_{i+1}[\mathcal{I}_v] - v_{i+1}^{\text{ref}}[\mathcal{I}_v]\|_2^2 + \eta \Delta_i,
+\end{equation}
+select the top-$M$ ($M=8$) worst-violating counterexamples, and update $\psi$ via decoupled Adam step sizes ($\eta_{\text{drag}} = 1.6, \eta_{\text{contact}} = 0.14, \eta_{\text{mlp}} = 0.015$) on the composite dynamics-and-wrench loss:
+\begin{equation}
+  \mathcal{L}_{\text{CEG}}(\psi) = \frac{1}{M}\sum_{i=1}^M \Big(w_q \|\hat{q}_{i+1}[\mathcal{I}_q] - q_{i+1}^{\text{ref}}[\mathcal{I}_q]\|_2^2 + w_v \|\hat{v}_{i+1}[\mathcal{I}_v] - v_{i+1}^{\text{ref}}[\mathcal{I}_v]\|_2^2 + w_f \|\hat{F}_i - F_i^{\text{ref}}\|_2^2\Big).
+\end{equation}
+
+\textbf{Mini-Batch Zero-Leakage SHAC.} With $\psi$ frozen, we optimize $\pi_\theta$ and value critic $V_\omega$ via Short-Horizon Actor-Critic (\textsc{SHAC})~\cite{xu2022accelerated} over horizon $H \in \{10, 12\}$ across mini-batches of $|\mathcal{S}_b|=2$ training initial states from $\mathcal{D}_{\text{train}}$ to prevent single-state overfitting. Crucially, we initialize the terminal linear layer of $V_\omega$ to exact zero, freeze $\omega$ during actor backpropagation, and gate optimizer steps on $\|\nabla_\theta J_{\text{SHAC}}\|_2 > 10^{-10}$, guaranteeing that a contact-blind model cannot drift via random critic bootstrap noise.
+
+\subsection{Strict Oracle Acceptance, Process Sandbox, and Full Rollback}
+\label{sec:oracle}
+
+\textbf{Process-Isolated Differentiable Sandbox.} Shaping rewards $R_{\text{train}}(s)$ are compiled through a two-stage safety barrier: (i) static Python AST whitelisting that rejects imports, loops, private attributes, and dunder string literals, and (ii) a child process constrained by \texttt{RLIMIT\_CPU=3s} and \texttt{RLIMIT\_FSIZE=0} that executes a randomized \texttt{float64} autograd probe to reject non-differentiable step functions ($\sum_{k \neq u} \|\nabla_{s_k} R\|_2 < 10^{-8}$) or \texttt{NaN} gradients before main-process compilation.
+
+\textbf{Lexicographic Ground-Truth Oracle \& Full Rollback.} Policy acceptance on $\mathcal{D}_{\text{val}}$ is governed exclusively by an immutable oracle evaluator independent of $R_{\text{train}}$. For candidate policy $\theta^{(k)}$, let $C(\theta^{(k)}) \in [0, 1]$ denote the fraction of validation episodes satisfying hard physical invariants (finite states, object on table, upright posture), $S(\theta^{(k)}) \in [0, 1]$ denote strict physical task success (requiring verified pairwise contact impulse $I_{\text{pair}} = \int \|F_{A\to B}(t)\|_2\,dt \ge I_{\min}$, signed opening displacement, and terminal braking speed $\|v_{\text{obj}, T}\|_2 \le v_{\max}$), and $\bar{J}_{\text{oracle}}(\theta^{(k)})$ denote continuous target accuracy. Candidates are ranked lexicographically:
+\begin{equation}
+  \mathcal{K}(\theta) = \big(\mathbb{I}[C(\theta) = 1],\; S(\theta),\; \bar{J}_{\text{oracle}}(\theta)\big).
+  \label{eq:lex}
+\end{equation}
+Whenever $\mathcal{K}(\theta^{(k)}) < \mathcal{K}(\theta^{\star})$, we execute a \textbf{complete training-state rollback} restoring $\{\theta^{\star}, \omega^{\star}, \text{Adam}_\theta^{\star}, \text{Adam}_\omega^{\star}\}$ simultaneously, eliminating momentum-induced post-rollback oscillations.
+
+\subsection{Precondition-Aware Skill Library and Zero-Shot Transition Bridge}
+\label{sec:bridge}
+
+Each skill committed to the persistent versioned \texttt{SkillLibrary} stores its empirical arm-joint initiation set $\mathcal{I}_m = \{q : \|q_{\text{arm}} - \bar{q}_{\text{arm}, m}\|_2 \le r_m\}$ estimated over $\mathcal{D}_{\text{train}}$ and must strictly dominate any incumbent version under Eq.~\eqref{eq:lex} ($\mathcal{K}_{\text{new}} > \mathcal{K}_{\text{inc}}$) while passing tensor integrity checks.
+
+When executing an arbitrary multi-skill sequence $(m_1, m_2)$ continuously without simulator resets—preserving full \texttt{MjData} state $\Sigma_t = (\texttt{time}, \texttt{qpos}, \texttt{qvel}, \texttt{act}, \texttt{ctrl}, \texttt{qacc\_warmstart})$—the terminal posture $q_{T_1, \text{arm}}$ of $m_1$ frequently violates $q_{T_1, \text{arm}} \notin \mathcal{I}_{m_2}$ (especially under reversed task order $B \to A$). Whenever \texttt{check\_precondition} detects $\|q_{\text{arm}} - \bar{q}_{\text{arm}, m_2}\|_2 > r_{m_2}$, our executor invokes a zero-training-step, 4-waypoint collision-free closed-loop gravity-compensated PD bridge through real \texttt{env.step(u)} dynamics: (1) vertical lift above tabletop obstacles ($z_{\text{ee}} > 0.16\,\text{m}$), (2) retracted yaw slew inside the target object radius ($q_{\text{elbow}} = \bar{q}_{m_2, 2} + 0.12\,\text{rad}$), (3) vertical descent behind the target object, and (4) damped settle into $\bar{q}_{\text{arm}, m_2}$ ($\|e_q\|_2 \le 0.012\,\text{rad}, \|\dot{q}\|_2 \le 0.04\,\text{rad/s}$) before handing control to $\pi_{m_2}$.
+
+\begin{table*}[!htbp]
+\centering
+\caption{\textbf{Stage A: Multi-Step Contact Rollout Parity \& Causal Finite-Difference Gradient Audit.} Evaluated over $N=20$ randomized states per regime on \texttt{arm\_push\_puck} and \texttt{arm\_slide\_drawer\_open}. Central finite-difference 5-step Jacobians $\nabla_u^{\text{FD}} q_{\text{obj},5}$ ($\epsilon = 10^{-2}$) in reference MuJoCo 4.2.0 are compared against PyTorch autograd through three surrogate variants.}
+\label{tab:stage_a}
+\small
+\begin{tabularx}{\textwidth}{l l c c c c c}
+\toprule
+\textbf{Task \& Contact Regime} & \textbf{Surrogate Variant} & \textbf{$H=1$ Err (m)} & \textbf{$H=5$ Mean / P95 (m)} & \textbf{$H=10$ Err (m)} & \textbf{Autograd $\|\nabla_u q_{\text{obj}}\|$} & \textbf{CosSim vs.\ MuJoCo FD} \\
+\midrule
+\texttt{push\_puck} (\texttt{non\_contact}) & All 3 Variants & 0.00000 & 0.00000 / 0.00000 & 0.00000 & 0.00000 & --- (True FD = 0) \\
+\texttt{push\_puck} (\texttt{contact\_onset}) & \texttt{v0.2} Floor-Only & 0.01196 & 0.05430 / 0.05977 & 0.06779 & \textcolor{warn}{\textbf{0.00000}} & \textcolor{warn}{\textbf{0.0000}} \\
+\texttt{push\_puck} (\texttt{contact\_onset}) & \texttt{v0.3} Mismatched Prior & 0.00884 & 0.03627 / 0.04067 & 0.04747 & 0.04184 & 0.9230 \\
+\texttt{push\_puck} (\texttt{contact\_onset}) & \textbf{\texttt{v0.3} CEG-Calibrated} & \textbf{0.00117} & \textbf{0.01754 / 0.02403} & \textbf{0.02947} & \textbf{0.04373} & \textbf{0.9944} \\
+\texttt{push\_puck} (\texttt{sustained}) & \texttt{v0.2} Floor-Only & 0.01249 & 0.05984 / 0.06723 & 0.08021 & \textcolor{warn}{\textbf{0.00000}} & \textcolor{warn}{\textbf{0.0000}} \\
+\texttt{push\_puck} (\texttt{sustained}) & \texttt{v0.3} Mismatched Prior & 0.01001 & 0.05119 / 0.05951 & 0.07116 & 0.00990 & 0.5577 \\
+\texttt{push\_puck} (\texttt{sustained}) & \textbf{\texttt{v0.3} CEG-Calibrated} & \textbf{0.00102} & \textbf{0.00807 / 0.01897} & \textbf{0.01671} & \textbf{0.03562} & \textbf{0.8908} \\
+\midrule
+\texttt{slide\_drawer} (\texttt{contact\_onset}) & \texttt{v0.2} Floor-Only & 0.00090 & 0.02304 / 0.02773 & 0.05066 & \textcolor{warn}{\textbf{0.00000}} & \textcolor{warn}{\textbf{0.0000}} \\
+\texttt{slide\_drawer} (\texttt{contact\_onset}) & \texttt{v0.3} Mismatched Prior & 0.00091 & 0.01544 / 0.01858 & 0.02883 & 0.07623 & 0.6077 \\
+\texttt{slide\_drawer} (\texttt{contact\_onset}) & \textbf{\texttt{v0.3} CEG-Calibrated} & 0.00116 & \textbf{0.00414 / 0.00865} & \textbf{0.00740} & \textbf{0.14203} & \textbf{0.6194} \\
+\texttt{slide\_drawer} (\texttt{sustained}) & \texttt{v0.2} Floor-Only & 0.00126 & 0.02245 / 0.02874 & 0.04927 & \textcolor{warn}{\textbf{0.00000}} & \textcolor{warn}{\textbf{0.0000}} \\
+\texttt{slide\_drawer} (\texttt{sustained}) & \texttt{v0.3} Mismatched Prior & 0.00147 & 0.01622 / 0.02362 & 0.03173 & 0.07326 & 0.8479 \\
+\texttt{slide\_drawer} (\texttt{sustained}) & \textbf{\texttt{v0.3} CEG-Calibrated} & 0.00213 & \textbf{0.00566 / 0.01196} & \textbf{0.01441} & \textbf{0.13800} & \textbf{0.8648} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\section{Experiments}
+\label{sec:experiments}
+
+We structure our empirical evaluation into three progressive verification gates matching our architectural claims: \textbf{Stage A} (multi-step contact rollout parity and causal finite-difference gradient audit), \textbf{Stage B} (equal-budget multi-seed ablation on held-out out-of-distribution test states), and \textbf{Stage C} (bidirectional zero-shot skill chaining and adversarial commit rejection). All experiments execute in Python 3.11 with \texttt{mujoco==4.2.0} and \texttt{torch==2.16.0} (\texttt{float64}).
+
+\subsection{Stage A: Contact Rollout Parity \& Causal Gradient Audit}
+
+\textbf{Protocol.} To test whether component-level \textsc{CRBA}/\textsc{RNEA} parity translates into valid task gradients, we sample $N=20$ randomized state--action triples $(q_0, v_0, u)$ across three physical regimes (\texttt{non\_contact}, \texttt{contact\_onset}, and \texttt{sustained\_contact}) on \texttt{arm\_push\_puck} and \texttt{arm\_slide\_drawer\_open}. We compare three surrogates: (1) \texttt{v0.2 Floor-Only} (\texttt{enable\_pairwise\_object\_contact=False}), (2) \texttt{v0.3 Mismatched Prior} (uncalibrated soft/low-friction prior $k_p=180, k_d=8, \mu=0.15$), and (3) \texttt{v0.3 CEG-Calibrated} (calibrated on 36 transitions from 12 held-out calibration trajectories). We measure object position rollout error at $H \in \{1, 5, 10\}$ steps ($0.02$--$0.20\,\text{s}$) and the cosine similarity between $\nabla_u^{\text{auto}} q_{\text{obj}, 5}$ and central finite differences $\nabla_u^{\text{FD}} q_{\text{obj}, 5}$ in MuJoCo.
+
+\textbf{Findings (Table~\ref{tab:stage_a}).} In contact regimes, \texttt{v0.2 Floor-Only} exhibits an exact zero autograd norm ($0.00000$) despite non-zero ground-truth MuJoCo sensitivity ($\|\nabla_u^{\text{FD}} q_{\text{obj}, 5}\|_2 = 0.085$--$0.176$), confirming Eq.~\eqref{eq:zero_grad}. Pairwise action--reaction contact immediately restores non-zero directional gradients, and \textsc{CEG} calibration reduces $H=5$ object rollout error by $67.7\%$--$86.5\%$ over floor-only ($0.0598\,\text{m} \to 0.0081\,\text{m}$ on sustained puck pushing; $0.0230\,\text{m} \to 0.0041\,\text{m}$ on drawer onset) while raising causal gradient cosine similarity from $0.558$ to $\mathbf{0.891}$ (sustained puck) and $\mathbf{0.994}$ (puck onset).
+
+\begin{table*}[!htbp]
+\centering
+\caption{\textbf{Stage B: Equal-Budget Multi-Seed Ablation on Blind OOD $\mathcal{D}_{\text{test}}$ ($N=24$, $\pm 15\%$ Friction \& Mass Perturbations).} Mean $\pm$ std across 3 independent seeds (\texttt{[0, 1, 2]}) under identical real-MuJoCo step budgets ($\le 1275$ steps) and pure object-state training rewards (zero end-effector proximity shaping). Constraint violation rate was $0.0\%$ across all 36 runs.}
+\label{tab:stage_b}
+\small
+\begin{tabularx}{\textwidth}{l l c c c c c}
+\toprule
+\textbf{Manipulation Task} & \textbf{Method} & \textbf{Real Steps} & \textbf{OOD Test Success (\%)} & \textbf{Target Error (m)} & \textbf{Impulse ($\text{N}\cdot\text{s}$)} & \textbf{1-Step WM MSE} \\
+\midrule
+\texttt{arm\_push\_puck} & \texttt{mujo\_model\_free\_pg} & 1260 & $0.0 \pm 0.0$ & $0.0779 \pm 0.0040$ & 0.604 & --- \\
+(Nominal Rubber, & \texttt{shac\_v02\_no\_pair\_contact} & 1260 & $0.0 \pm 0.0$ & $0.0877 \pm 0.0000$ & 0.000 & $2.84 \times 10^{-26}$ \\
+tol $\le 0.050\,\text{m}$, & \texttt{shac\_fixed\_mismatched\_surrogate} & 1260 & $93.1 \pm 9.8$ & $0.0310 \pm 0.0063$ & 0.650 & $5.81 \times 10^{-6}$ \\
+speed $\le 0.080\,\text{m/s}$) & \textbf{\texttt{ceg\_wm\_shac\_ours}} & 1275 & $\mathbf{95.8 \pm 3.4}$ & $\mathbf{0.0216 \pm 0.0033}$ & 0.550 & $\mathbf{5.66 \times 10^{-7}}$ \\
+\midrule
+\texttt{arm\_slide\_drawer} & \texttt{mujo\_model\_free\_pg} & 1260 & $66.7 \pm 47.1$ & $0.0065 \pm 0.0092$ & 1.563 & --- \\
+(Signed U-Handle, & \texttt{shac\_v02\_no\_pair\_contact} & 1260 & $0.0 \pm 0.0$ & $0.0533 \pm 0.0001$ & 0.005 & $1.27 \times 10^{-8}$ \\
+$\Delta x_{\text{open}} \ge +0.060\,\text{m}$, & \texttt{shac\_fixed\_mismatched\_surrogate} & 1260 & $\mathbf{100.0 \pm 0.0}$ & $\mathbf{0.0000 \pm 0.0000}$ & 13.924 & $\mathbf{6.02 \times 10^{-6}}$ \\
+imp $\ge 0.050\,\text{N}\cdot\text{s}$) & \textbf{\texttt{ceg\_wm\_shac\_ours}} & 1275 & $\mathbf{100.0 \pm 0.0}$ & $\mathbf{0.0000 \pm 0.0000}$ & 16.517 & $7.01 \times 10^{-6}$ \\
+\midrule
+\texttt{low\_friction\_stop} & \texttt{mujo\_model\_free\_pg} & 1260 & $0.0 \pm 0.0$ & $0.0831 \pm 0.0064$ & 0.017 & --- \\
+(Icy Surface $\mu=0.04$, & \texttt{shac\_v02\_no\_pair\_contact} & 1260 & $0.0 \pm 0.0$ & $0.0877 \pm 0.0000$ & 0.000 & $3.16 \times 10^{-19}$ \\
+tol $\le 0.038\,\text{m}$, & \texttt{shac\_fixed\_mismatched\_surrogate} & 1260 & $0.0 \pm 0.0$ & $0.0969 \pm 0.0130$ & 0.059 & $2.62 \times 10^{-6}$ \\
+speed $\le 0.065\,\text{m/s}$) & \textbf{\texttt{ceg\_wm\_shac\_ours}} & 1275 & $\mathbf{41.7 \pm 20.7}$ & $\mathbf{0.0457 \pm 0.0070}$ & \textbf{0.075} & $\mathbf{5.62 \times 10^{-7}}$ \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Stage B: Equal-Budget Multi-Seed Ablation}
+
+\textbf{Protocol.} We compare four methods across seeds $\{0, 1, 2\}$ under an identical real-simulator budget ($1260$--$1275$ MuJoCo steps): (1) \texttt{mujo\_model\_free\_pg} (on-policy REINFORCE with learned value baseline directly in MuJoCo), (2) \texttt{shac\_v02\_no\_pair\_contact}, (3) \texttt{shac\_fixed\_mismatched\_surrogate} (pairwise contact enabled, fixed uncalibrated contact/drag prior), and (4) \texttt{ceg\_wm\_shac\_ours} (initialized from the \emph{exact same} mismatched prior, with online counterexample world-model calibration and failure-driven braking weight revision). Initial state sets are strictly disjoint: $|\mathcal{D}_{\text{train}}|=12$, $|\mathcal{D}_{\text{val}}|=6$ (nominal physics), and blind $|\mathcal{D}_{\text{test}}|=24$ subjected to $\pm 15\%$ uniform random perturbations in both Coulomb friction and object mass. In addition to nominal \texttt{arm\_push\_puck} and \texttt{arm\_slide\_drawer\_open}, we evaluate \texttt{arm\_low\_friction\_narrow\_stop}, where the real tabletop is icy ($\mu = 0.04$, free-joint damping $0.25$) with a tight $3.8\,\text{cm}$ stopping zone, whereas the surrogate prior assumes sticky high-drag rubber ($\gamma_{\text{drag}} = 14.8, k_p = 60$).
+
+\textbf{Findings (Table~\ref{tab:stage_b}).}
+\begin{itemize}
+\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+  \item \textbf{Elimination of Non-Causal Baselines:} Once end-effector proximity shaping is removed, \texttt{shac\_v02\_no\_pair\_contact} scores \textbf{$0.0\%$ success across all 3 tasks and all 9 seeds}, remaining stationary at its gravity-compensated hold posture ($0.000\,\text{N}\cdot\text{s}$ puck impulse). Under the tight 1260-step budget ($\sim 36$ episodes), high-variance \texttt{mujo\_model\_free\_pg} fails to discover precision braking ($0.0\%$ on both puck tasks) and exhibits severe seed variance on drawer pulling ($66.7 \pm 47.1\%$).
+  \item \textbf{When Coarse Contact Suffices vs.\ When Calibration Is Essential:} On well-damped nominal manipulation (\texttt{arm\_push\_puck} and \texttt{arm\_slide\_drawer\_open}), coarse directional contact gradients already allow \texttt{shac\_fixed\_mismatched\_surrogate} to reach $93.1\%$ and $100.0\%$ success, while \textsc{CEG-WM+SHAC} further tightens puck terminal error by $30.3\%$ ($0.0310\,\text{m} \to 0.0216\,\text{m}$) and cuts 1-step object MSE tenfold ($5.81 \times 10^{-6} \to 5.66 \times 10^{-7}$). Conversely, on friction-sensitive \texttt{arm\_low\_friction\_narrow\_stop}, the fixed high-drag prior severely under-predicts icy glide, causing every seed of \texttt{shac\_fixed\_mismatched\_surrogate} to overshoot or roll back ($0.0 \pm 0.0\%$ success, $0.0969\,\text{m}$ error). By driving $\gamma_{\text{drag}}$ from $14.8 \to 0.0$ on mined overshoot counterexamples, \textsc{CEG-WM+SHAC} reduces 1-step object MSE to $5.62 \times 10^{-7}$ and achieves $\mathbf{41.7 \pm 20.7\%}$ blind OOD success (peaking at $70.8\%$ on seed 0, $0.0457\,\text{m}$ mean error).
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Stage C: Continuous Multi-Skill Chaining ($N=20$ Held-Out Episodes).} Zero-shot reuse ($0$ extra policy training steps) across forward ($A \to B$: \texttt{push\_puck} $\to$ \texttt{slide\_drawer}) and reversed ($B \to A$) task orders, preserving full \texttt{MjData} state.}
+\label{tab:stage_c}
+\footnotesize
+\begin{tabularx}{\linewidth}{X c c c c}
+\toprule
+\textbf{Chaining Mode} & \textbf{Train Steps} & \textbf{Bridge} & \textbf{Stage 2} & \textbf{Both OK} \\
+\midrule
+Naive Zero-Shot ($A \to B$) & 0 & 0.0 & 0.0\% & 0.0\% \\
+\textbf{Precond.\ Bridge ($A \to B$)} & \textbf{0} & 69.8 & \textbf{100.0\%} & \textbf{100.0\%} \\
+Naive Zero-Shot ($B \to A$) & 0 & 0.0 & 0.0\% & 0.0\% \\
+\textbf{Precond.\ Bridge ($B \to A$)} & \textbf{0} & 56.3 & \textbf{100.0\%} & \textbf{100.0\%} \\
+Low-Budget Scratch ($A \to B$) & 225 & 0.0 & 0.0\% & 0.0\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Stage C: Bidirectional Zero-Shot Skill Chaining \& Regression Guard}
+
+\textbf{Findings (Table~\ref{tab:stage_c}).} Directly invoking a committed skill from the terminal state of another skill (\texttt{Naive Zero-Shot}) fails completely ($0.0\%$ Stage-2 success in both $A \to B$ and reversed $B \to A$) due to severe arm-posture covariate shift between the $+x$ puck workspace ($y=0$) and the $-y$ drawer handle ($y=-0.22\,\text{m}$), and low-budget unbridged retraining ($225$ real steps) likewise fails ($0.0\%$). By checking stored initiation-set bounds $\mathcal{I}_m$ and executing the closed-loop high-clearance PD transition bridge ($56.3$--$69.8$ real execution steps, \textbf{$0$ extra policy training steps}), \textbf{Precondition-Bridged Reuse achieves $100.0\%$ two-stage success ($20/20$) in both $A \to B$ and reversed $B \to A$ orderings} without disturbing already manipulated objects. Finally, injecting (i) a corrupted state dictionary and (ii) a policy trained on a mechanically locked drawer ($0.0\%$ validation success) into \texttt{SkillLibrary.commit()} results in $100\%$ deterministic rejection (\texttt{REJECTED\_CORRUPT\_WEIGHTS} and \texttt{REJECTED\_REGRESSION}), preserving $100.0\%$ post-attack $B \to A$ chained success.
+
+\takeaway{Summary of Verified Findings}{Pairwise action--reaction geometry is a necessary causal prerequisite for differentiable manipulation surrogates; online counterexample calibration yields decisive gains specifically when environmental friction/drag priors are misspecified; and initiation-set precondition bridging enables order-invariant zero-shot skill chaining.}
+
+\section{Limitations}
+\label{sec:limitations}
+
+First, our pairwise contact engine currently models analytical primitives (spheres, capsules, cylinders, planes); extending counterexample calibration to arbitrary non-convex meshes or multi-finger grasping requires differentiable signed-distance fields or implicit convex collision layers. Second, while \textsc{CEG-WM+SHAC} substantially outperforms all baselines on \texttt{arm\_low\_friction\_narrow\_stop}, inter-seed variance ($25.0\%$--$70.8\%$) indicates sensitivity to early exploratory contact coverage under tight step budgets. Third, our precondition bridge assumes free-space kinematic clearance above tabletop obstacles and should be replaced by collision-aware motion planning in cluttered 3D scenes.
+
+\begin{thebibliography}{9}
+\footnotesize
+\bibitem{todorov2012mujoco}
+E.~Todorov, T.~Erez, and Y.~Tassa.
+\newblock MuJoCo: A physics engine for model-based control.
+\newblock In \emph{IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, pages 5026--5033, 2012.
+
+\bibitem{featherstone2008rigid}
+R.~Featherstone.
+\newblock \emph{Rigid Body Dynamics Algorithms}.
+\newblock Springer, 2008.
+
+\bibitem{xu2022accelerated}
+J.~Xu, V.~Makoviychuk, Y.~Narang, F.~Ramos, W.~Matusik, A.~Garg, and M.~Macklin.
+\newblock Accelerated policy learning with parallel differentiable simulation.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2022.
+
+\bibitem{howell2022dojo}
+T.~A. Howell, S.~Le~Cleac'h, J.~Z. Kolter, M.~Schwager, and Z.~Manchester.
+\newblock Dojo: A differentiable physics engine for robotics.
+\newblock \emph{arXiv preprint arXiv:2203.00806}, 2022.
+
+\bibitem{ma2023eureka}
+Y.~J. Ma, W.~Liang, G.~Wang, D.-A. Huang, O.~Bastani, D.~Jayaraman, Y.~Zhu, L.~Fan, and A.~Anima.
+\newblock Eureka: Human-level reward design via coding large language models.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2024.
+
+\bibitem{wang2023voyager}
+G.~Wang, Y.~Xie, Y.~Jiang, A.~Mandlekar, C.~Xiao, Y.~Zhu, L.~Fan, and A.~Anima.
+\newblock Voyager: An open-ended embodied agent with large language models.
+\newblock \emph{Transactions on Machine Learning Research (TMLR)}, 2024.
+
+\bibitem{konidaris2009skill}
+G.~Konidaris and A.~G. Barto.
+\newblock Skill discovery in continuous reinforcement learning domains using skill chaining.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, volume~22, 2009.
+\end{thebibliography}
+
+\end{document}
