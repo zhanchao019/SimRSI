@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simrsi"
-version = "0.2.0"
-description = "DynaMimic-RSI: Differentiable MuJoCo-parity rigid-body world model, SHAC, and multi-skill chaining"
+version = "0.3.0"
+description = "SimRSI v0.3.0: Counterexample-Guided Differentiable Pairwise-Contact World Model, Strict Oracle Acceptance, and Precondition-Aware Zero-Shot Skill Reuse"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "mujoco>=3.0",
-    "torch>=2.0",
-    "numpy>=1.24",
-    "pillow>=10.0",
+    "mujoco>=4.2.0",
+    "torch>=2.16.0",
+    "numpy>=2.0.0",
+    "pillow>=10.0.0",
 ]
 
 [tool.setuptools.packages.find]
