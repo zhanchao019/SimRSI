@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -31,7 +31,6 @@ class SHACActor(nn.Module):
             nn.ELU(),
             nn.Linear(hidden_dim, act_dim),
         )
-        # Small final layer init so baseline/initial policies start near default_ctrl.
         nn.init.uniform_(self.net[-1].weight, -1e-3, 1e-3)
         nn.init.zeros_(self.net[-1].bias)
 
@@ -56,7 +55,7 @@ class SHACActor(nn.Module):
 
 
 class SHACCritic(nn.Module):
-    """Value function bootstrapping the truncated SHAC rollout horizon."""
+    """Value function bootstrapping the truncated SHAC rollout horizon (zero-initialized terminal head)."""
 
     def __init__(self, obs_dim: int, hidden_dim: int = 64) -> None:
         super().__init__()
@@ -67,6 +66,8 @@ class SHACCritic(nn.Module):
             nn.ELU(),
             nn.Linear(hidden_dim, 1),
         )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
         self.double()
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
@@ -74,7 +75,7 @@ class SHACCritic(nn.Module):
 
 
 class SHACTrainer:
-    """Short-Horizon Actor-Critic trainer using truncated BPTT through DynaMimicWorldModel."""
+    """Short-Horizon Actor-Critic trainer using truncated BPTT across mini-batches of initial states."""
 
     def __init__(
         self,
@@ -103,49 +104,79 @@ class SHACTrainer:
         reward_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor],
         n_updates: int = 4,
     ) -> Dict[str, float]:
+        if q0.ndim == 1:
+            q_batch = q0.unsqueeze(0)
+            v_batch = v0.unsqueeze(0)
+        else:
+            q_batch = q0
+            v_batch = v0
+        batch_sz = q_batch.shape[0]
+
         actor_losses: List[float] = []
         critic_losses: List[float] = []
         returns: List[float] = []
 
         for _ in range(n_updates):
+            for p_c in self.critic.parameters():
+                p_c.requires_grad_(False)
+
             self.opt_actor.zero_grad()
-            q_end, v_end, rewards, obs_list = self.wm.rollout_trajectory(
-                q0.detach(),
-                v0.detach(),
-                self.actor,
-                obs_fn,
-                state_fn,
-                reward_fn,
-                horizon=self.horizon,
+            total_actor_loss = torch.zeros((), dtype=torch.float64)
+            all_obs: List[torch.Tensor] = []
+            all_targets: List[torch.Tensor] = []
+            ep_rets = 0.0
+
+            for b in range(batch_sz):
+                q_end, v_end, rewards, obs_list = self.wm.rollout_trajectory(
+                    q_batch[b].detach(),
+                    v_batch[b].detach(),
+                    self.actor,
+                    obs_fn,
+                    state_fn,
+                    reward_fn,
+                    horizon=self.horizon,
+                )
+                obs_end = obs_fn(q_end, v_end)
+                val_end = self.critic(obs_end.unsqueeze(0)).squeeze(0)
+
+                ret = val_end
+                discounted: List[torch.Tensor] = []
+                for r in reversed(rewards):
+                    ret = r + self.gamma * ret
+                    discounted.append(ret)
+                discounted.reverse()
+
+                total_actor_loss = total_actor_loss - discounted[0] / batch_sz
+                all_obs.extend([o.detach() for o in obs_list])
+                all_targets.extend([g.detach() for g in discounted])
+                ep_rets += float(sum(r.detach().item() for r in rewards)) / batch_sz
+
+            total_actor_loss.backward()
+            actor_gnorm = float(
+                sum(float(torch.sum(p.grad * p.grad).item()) for p in self.actor.parameters() if p.grad is not None) ** 0.5
             )
-            obs_end = obs_fn(q_end, v_end)
-            val_end = self.critic(obs_end.unsqueeze(0)).squeeze(0)
+            if actor_gnorm > 1e-10:
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=2.0)
+                self.opt_actor.step()
 
-            ret = val_end
-            discounted: List[torch.Tensor] = []
-            for r in reversed(rewards):
-                ret = r + self.gamma * ret
-                discounted.append(ret)
-            discounted.reverse()
+            for p_c in self.critic.parameters():
+                p_c.requires_grad_(True)
 
-            actor_loss = -discounted[0]
-            actor_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=2.0)
-            self.opt_actor.step()
+            if actor_gnorm > 1e-10:
+                self.opt_critic.zero_grad()
+                obs_mat = torch.stack(all_obs, dim=0)
+                pred_v = self.critic(obs_mat)
+                target_v = torch.stack(all_targets, dim=0)
+                critic_loss = torch.nn.functional.mse_loss(pred_v, target_v)
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=2.0)
+                self.opt_critic.step()
+                critic_losses.append(float(critic_loss.detach().item()))
+            else:
+                critic_losses.append(0.0)
 
-            # Critic TD target update on detached returns
-            self.opt_critic.zero_grad()
-            obs_batch = torch.stack([o.detach() for o in obs_list], dim=0)
-            pred_v = self.critic(obs_batch)
-            target_v = torch.stack([g.detach() for g in discounted], dim=0)
-            critic_loss = torch.nn.functional.mse_loss(pred_v, target_v)
-            critic_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=2.0)
-            self.opt_critic.step()
-
-            actor_losses.append(float(actor_loss.detach().item()))
-            critic_losses.append(float(critic_loss.detach().item()))
-            returns.append(float(sum(r.detach().item() for r in rewards)))
+            actor_losses.append(float(total_actor_loss.detach().item()))
+            returns.append(ep_rets)
 
         return {
             "actor_loss": sum(actor_losses) / len(actor_losses),
