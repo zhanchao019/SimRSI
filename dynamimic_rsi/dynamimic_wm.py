@@ -1,168 +1,167 @@
-"""DynaMimic-style differentiable rigid-body + contact-cone world model and reward sandbox."""
+"""DynaMimic-style Differentiable Rigid-Body + Pairwise Contact & Sliding Drag World Model (SimRSI v0.3.0)."""
 
 from __future__ import annotations
 
-import math
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-import mujoco
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from .kinematics_crba import DifferentiableRigidBodyModel
+from .pairwise_contact import ContactPairSpec, PairwiseContactEngine, build_arm_contact_pairs
+from .sandbox import SubprocessRewardSandbox as DifferentiableRewardSandbox
+
+__all__ = ["DifferentiableRewardSandbox", "DynaMimicWorldModel"]
 
 
-class DifferentiableRewardSandbox:
-    """Safely compile and execute differentiable PyTorch reward expressions."""
-
-    _ALLOWED_GLOBALS = {
-        "__builtins__": {
-            "abs": abs,
-            "min": min,
-            "max": max,
-            "float": float,
-            "int": int,
-            "len": len,
-            "sum": sum,
-        },
-        "torch": torch,
-        "math": math,
-    }
-
-    def __init__(self, code: str) -> None:
-        self.code = code
-        self.fn = self._compile(code)
-
-    @classmethod
-    def _compile(cls, code: str) -> Callable[[Dict[str, torch.Tensor]], torch.Tensor]:
-        forbidden = ("import ", "__", "open(", "exec(", "eval(", "os.", "sys.", "subprocess")
-        for tok in forbidden:
-            if tok in code:
-                raise ValueError(f"Disallowed token in reward sandbox: {tok!r}")
-        env: Dict[str, Any] = {}
-        exec(compile(code, "<reward_sandbox>", "exec"), dict(cls._ALLOWED_GLOBALS), env)
-        if "compute_reward" not in env or not callable(env["compute_reward"]):
-            raise ValueError("Reward code must define a callable compute_reward(state).")
-        return env["compute_reward"]
-
-    def __call__(self, state: Dict[str, torch.Tensor]) -> torch.Tensor:
-        out = self.fn(state)
-        if not isinstance(out, torch.Tensor):
-            return torch.tensor(float(out), dtype=torch.float64)
-        return out
-
-
-class DynaMimicWorldModel:
-    """Two-substep differentiable rigid-body world model with smooth contact cone.
-
-    Supports both direct-torque actuators (custom arm/humanoid) and stiff PD position
-    servos (Menagerie Franka Emika Panda kp=4500 & Unitree G1 kp=500) via implicit
-    diagonal stiffness/damping stabilization in a single Cholesky solve per substep.
-    """
+class DynaMimicWorldModel(nn.Module):
+    """Differentiable rigid-body + pairwise contact-cone world model with CEG parameter refinement."""
 
     def __init__(
         self,
         rbm: DifferentiableRigidBodyModel,
         dt: float = 0.02,
-        substeps: int = 2,
+        substeps: int = 4,
         contact_body_names: Optional[List[str]] = None,
+        contact_pairs: Optional[List[ContactPairSpec]] = None,
         floor_z: float = 0.0,
-        contact_kp: float = 1200.0,
-        contact_kd: float = 60.0,
-        contact_mu: float = 0.8,
-        contact_softness: float = 0.008,
+        contact_kp: float = 900.0,
+        contact_kd: float = 35.0,
+        contact_mu: float = 0.55,
+        init_plane_mu: Optional[float] = None,
+        init_object_drag_override: Optional[float] = None,
+        object_slide_dofs: Optional[List[int]] = None,
+        contact_softness: float = 0.006,
+        enable_pairwise_object_contact: bool = True,
+        enable_residual_mlp: bool = True,
+        joint_limit_kp: float = 120.0,
     ) -> None:
+        super().__init__()
         self.rbm = rbm
         self.dt = float(dt)
         self.substeps = int(substeps)
         self.h = self.dt / max(1, self.substeps)
         self.floor_z = float(floor_z)
-        self.contact_kp = float(contact_kp)
-        self.contact_kd = float(contact_kd)
-        self.contact_mu = float(contact_mu)
-        self.contact_softness = float(contact_softness)
+        self.joint_limit_kp = float(joint_limit_kp)
 
-        if contact_body_names is None:
-            self.contact_body_ids = [
-                b for b in range(1, rbm.nbody) if rbm.body_mass[b].item() > 0
+        if contact_pairs is None and all(
+            k in rbm.body_name_to_id for k in ("ee", "puck", "drawer")
+        ):
+            contact_pairs = build_arm_contact_pairs(rbm)
+            if object_slide_dofs is None:
+                puck_id = rbm.body_name_to_id["puck"]
+                object_slide_dofs = list(rbm.body_dof_indices[puck_id][:2])
+        elif contact_pairs is None:
+            names = contact_body_names or [
+                n for n, bid in rbm.body_name_to_id.items() if rbm.body_mass[bid].item() > 0
             ][-4:]
-        else:
-            self.contact_body_ids = [
-                rbm.body_name_to_id[n] for n in contact_body_names if n in rbm.body_name_to_id
+            contact_pairs = [
+                ContactPairSpec(
+                    name=f"floor_{n}",
+                    kind="body_plane",
+                    body_a=0,
+                    body_b=rbm.body_name_to_id[n],
+                    half_extents_b=(0.0, 0.0, 0.0),
+                    plane_z=floor_z,
+                )
+                for n in names
+                if n in rbm.body_name_to_id
             ]
 
-        # Precompute implicit stabilization diagonal terms (damping + PD servo stiffness/damping).
+        self.contact_engine = PairwiseContactEngine(
+            rbm=rbm,
+            pairs=contact_pairs,
+            init_kp=contact_kp,
+            init_kd=contact_kd,
+            init_mu=contact_mu,
+            init_plane_mu=init_plane_mu,
+            init_object_drag_override=init_object_drag_override,
+            object_slide_dofs=object_slide_dofs,
+            softness=contact_softness,
+            enable_pairwise_object_contact=enable_pairwise_object_contact,
+            enable_residual_mlp=enable_residual_mlp,
+        )
+
+        j_limited = []
+        for j in range(rbm.njnt):
+            if bool(rbm.mj_model.jnt_limited[j]) and rbm.jnt_type[j] in (2, 3):
+                qadr = rbm.jnt_qposadr[j]
+                dadr = rbm.jnt_dofadr[j]
+                lo, hi = float(rbm.mj_model.jnt_range[j, 0]), float(rbm.mj_model.jnt_range[j, 1])
+                j_limited.append((qadr, dadr, lo, hi))
+        self._limited_joints = j_limited
+
         self.damp_diag = rbm.dof_damping + rbm.dof_kd_servo
-        self.kp_diag = rbm.dof_kp_servo + rbm.jnt_stiffness[: rbm.nv] if rbm.njnt == rbm.nv else rbm.dof_kp_servo
+        self.kp_diag = (
+            rbm.dof_kp_servo + rbm.jnt_stiffness[: rbm.nv]
+            if rbm.njnt == rbm.nv
+            else rbm.dof_kp_servo
+        )
 
     def smooth_contact_force(
         self, pos_z: torch.Tensor, vel_3: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Differentiable softplus normal spring-damper + tanh Coulomb friction cone."""
         pen = self.floor_z - pos_z
-        # Smooth penetration depth >= 0
-        s = self.contact_softness
-        depth = s * torch.nn.functional.softplus(pen / s)
-        # Gate damping smoothly with contact activation
-        gate = torch.sigmoid(pen / s)
-        vn = vel_3[2]
-        f_n = torch.relu(self.contact_kp * depth - self.contact_kd * vn * gate)
-        # Tangential friction within Coulomb cone |f_t| <= mu * f_n
-        vt = vel_3[:2]
-        vt_norm = torch.sqrt(torch.sum(vt * vt) + 1e-8)
-        f_t_mag = self.contact_mu * f_n * torch.tanh(vt_norm / 0.05)
-        f_t = -f_t_mag * (vt / vt_norm)
-        f_world = torch.stack([f_t[0], f_t[1], f_n], dim=0)
-        return f_world, f_n
+        n_up = torch.tensor([0.0, 0.0, 1.0], dtype=pos_z.dtype, device=pos_z.device)
+        f_w = self.contact_engine.plane_law.compute_force(pen, n_up, -vel_3)
+        return f_w, f_w[2]
 
-    def _contact_generalized_forces(
-        self, q: torch.Tensor, v: torch.Tensor
-    ) -> torch.Tensor:
-        tau_c = torch.zeros(self.rbm.nv, dtype=q.dtype, device=q.device)
-        if not self.contact_body_ids:
-            return tau_c
-        _, p_w, _ = self.rbm.forward_kinematics(q)
-        for bid in self.contact_body_ids:
-            pz = p_w[bid][2]
-            if float(pz.detach().item()) > self.floor_z + 0.12:
-                continue
-            Jp, _ = self.rbm.body_jacobian(q, bid)
-            vel = Jp @ v
-            f_w, _ = self.smooth_contact_force(pz, vel)
-            tau_c = tau_c + Jp.T @ f_w
-        return tau_c
+    def _joint_limit_torques(self, q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        tau_lim = torch.zeros(self.rbm.nv, dtype=q.dtype, device=q.device)
+        if not self._limited_joints:
+            return tau_lim
+        s = 0.005
+        for qadr, dadr, lo, hi in self._limited_joints:
+            qj, vj = q[qadr], v[dadr]
+            pen_lo = s * F.softplus((lo - qj) / s)
+            pen_hi = s * F.softplus((qj - hi) / s)
+            f_lim = self.joint_limit_kp * (pen_lo - pen_hi) - 4.0 * vj * (
+                torch.sigmoid((lo - qj) / s) + torch.sigmoid((qj - hi) / s)
+            )
+            tau_lim = tau_lim.index_add(0, torch.tensor([dadr], device=q.device), f_lim.unsqueeze(0))
+        return tau_lim
 
-    def step(
+    def step_with_info(
         self, q: torch.Tensor, v: torch.Tensor, action: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Advance state (q, v) by dt using substeps of semi-implicit/implicit Euler."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         q_cur = q.to(dtype=self.rbm.dtype, device=self.rbm.device)
         v_cur = v.to(dtype=self.rbm.dtype, device=self.rbm.device)
         u_cur = action.to(dtype=self.rbm.dtype, device=self.rbm.device)
 
         h = self.h
         eye = torch.eye(self.rbm.nv, dtype=self.rbm.dtype, device=self.rbm.device)
-        implicit_diag = torch.diag(
-            h * self.damp_diag + (h * h) * self.kp_diag + 1e-6
-        )
+        drag_diag = torch.zeros(self.rbm.nv, dtype=self.rbm.dtype, device=self.rbm.device)
+        if self.contact_engine.object_slide_dofs:
+            d_val = self.contact_engine.object_drag_delta
+            for d_i in self.contact_engine.object_slide_dofs:
+                drag_diag[d_i] = d_val
+        implicit_diag = torch.diag(h * (self.damp_diag + drag_diag) + (h * h) * self.kp_diag + 1e-6)
+        last_forces: Dict[str, torch.Tensor] = {}
 
         for _ in range(self.substeps):
             M = self.rbm.mass_matrix(q_cur)
             bias = self.rbm.bias_forces(q_cur, v_cur)
             tau_act = self.rbm.compute_actuator_torques(q_cur, v_cur, u_cur)
             tau_damp = -self.rbm.dof_damping * v_cur
-            tau_c = self._contact_generalized_forces(q_cur, v_cur)
+            tau_c, last_forces = self.contact_engine.compute_generalized_forces(q_cur, v_cur)
+            tau_lim = self._joint_limit_torques(q_cur, v_cur)
 
             H_eff = 0.5 * (M + M.T) + implicit_diag + 1e-6 * eye
-            rhs = h * (tau_act + tau_damp + tau_c - bias)
+            rhs = h * (tau_act + tau_damp + tau_c + tau_lim - bias)
             L = torch.linalg.cholesky(H_eff)
             dv = torch.cholesky_solve(rhs.unsqueeze(-1), L).squeeze(-1)
-            v_next = v_cur + dv
-            # Gentle velocity bound for gradient stability during early random policies
-            v_next = v_next.clamp(min=-25.0, max=25.0)
+            v_next = 50.0 * torch.tanh((v_cur + dv) / 50.0)
             q_next = self.rbm.integrate_qpos(q_cur, v_next, h)
             q_cur, v_cur = q_next, v_next
 
-        return q_cur, v_cur
+        return q_cur, v_cur, last_forces
+
+    def step(
+        self, q: torch.Tensor, v: torch.Tensor, action: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        q_next, v_next, _ = self.step_with_info(q, v, action)
+        return q_next, v_next
 
     def rollout_trajectory(
         self,
@@ -174,7 +173,6 @@ class DynaMimicWorldModel:
         reward_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor],
         horizon: int = 16,
     ) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], List[torch.Tensor]]:
-        """Differentiable short-horizon rollout for SHAC / truncated BPTT."""
         q, v = q0, v0
         rewards: List[torch.Tensor] = []
         obs_list: List[torch.Tensor] = []
@@ -182,7 +180,78 @@ class DynaMimicWorldModel:
             obs = obs_fn(q, v)
             obs_list.append(obs)
             action = actor(obs.unsqueeze(0)).squeeze(0)
-            q, v = self.step(q, v, action)
+            q, v, forces = self.step_with_info(q, v, action)
             s_dict = state_fn(q, v, action)
+            s_dict["contact_forces"] = forces
             rewards.append(reward_fn(s_dict))
         return q, v, rewards, obs_list
+
+    def fit_on_counterexamples(
+        self,
+        transitions: Sequence[Dict[str, torch.Tensor]],
+        object_q_indices: Sequence[int],
+        object_v_indices: Sequence[int],
+        pair_force_key: Optional[str] = None,
+        lr: float = 1.4e-1,
+        n_steps: int = 8,
+        max_batch: int = 8,
+    ) -> Dict[str, float]:
+        """Refine pairwise contact & surface sliding drag parameters on mined MuJoCo counterexamples."""
+        if not transitions:
+            return {"loss_before": 0.0, "loss_after": 0.0}
+
+        q_idx = torch.tensor(list(object_q_indices), dtype=torch.long)
+        v_idx = torch.tensor(list(object_v_indices), dtype=torch.long)
+
+        cand = list(transitions[-96:]) if len(transitions) > 96 else list(transitions)
+        scored: List[Tuple[float, Dict[str, torch.Tensor]]] = []
+        with torch.no_grad():
+            for tr in cand:
+                obj_disp = float(torch.sum((tr["q_next"][q_idx] - tr["q"][q_idx]) ** 2).item())
+                obj_spd = float(torch.sum(tr["v_next"][v_idx] ** 2).item())
+                qp, vp, _ = self.step_with_info(tr["q"], tr["v"], tr["u"])
+                err = float(
+                    torch.sum((qp[q_idx] - tr["q_next"][q_idx]) ** 2).item()
+                    + 0.15 * torch.sum((vp[v_idx] - tr["v_next"][v_idx]) ** 2).item()
+                )
+                priority = err + 0.02 * (obj_disp + 0.05 * obj_spd)
+                scored.append((priority, tr))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_batch = [x[1] for x in scored[:max_batch]]
+
+        ce = self.contact_engine
+        opt = torch.optim.Adam([
+            {"params": [ce.raw_object_drag_delta], "lr": 1.6},
+            {"params": [ce.object_law.log_kp, ce.object_law.log_kd, ce.object_law.raw_mu, ce.plane_law.raw_mu], "lr": lr},
+            {"params": ce.object_law.res_mlp.parameters(), "lr": 0.015},
+        ])
+        loss_before, loss_after = 0.0, 0.0
+
+        for step_i in range(n_steps):
+            opt.zero_grad()
+            total_loss = torch.zeros((), dtype=torch.float64)
+            for tr in top_batch:
+                qp, vp, f_dict = self.step_with_info(tr["q"], tr["v"], tr["u"])
+                l_q = F.mse_loss(qp[q_idx], tr["q_next"][q_idx]) * 600.0
+                l_v = F.mse_loss(vp[v_idx], tr["v_next"][v_idx]) * 80.0
+                l_f = torch.zeros((), dtype=torch.float64)
+                if pair_force_key and "f_pair_gt" in tr and pair_force_key in f_dict:
+                    l_f = F.mse_loss(f_dict[pair_force_key] / 30.0, tr["f_pair_gt"] / 30.0) * 0.4
+                total_loss = total_loss + l_q + l_v + l_f
+            total_loss = total_loss / len(top_batch)
+            if step_i == 0:
+                loss_before = float(total_loss.detach().item())
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.contact_engine.parameters(), max_norm=5.0)
+            opt.step()
+            loss_after = float(total_loss.detach().item())
+
+        return {
+            "loss_before": loss_before,
+            "loss_after": loss_after,
+            "kp": float(self.contact_engine.object_law.kp.detach().item()),
+            "kd": float(self.contact_engine.object_law.kd.detach().item()),
+            "mu": float(self.contact_engine.object_law.mu.detach().item()),
+            "plane_mu": float(self.contact_engine.plane_law.mu.detach().item()),
+            "drag_delta": float(self.contact_engine.object_drag_delta.detach().item()),
+        }
