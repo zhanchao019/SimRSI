@@ -1,0 +1,9 @@
+# Locked Reproducibility Environment for SimRSI v0.3.0
+# Python 3.11.2 (Linux x86_64)
+# External Menagerie Reference Commit (https://github.com/google-deepmind/mujoco_menagerie.git):
+#   MENAGERIE_COMMIT=0b8773ab17a2472e819ac366cd9f73d4df352435
+mujoco==4.2.0
+torch==2.16.0+cpu
+numpy==2.4.6
+pillow==11.1.0
+scipy==1.15.2
